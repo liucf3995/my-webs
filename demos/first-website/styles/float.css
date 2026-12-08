@@ -1,0 +1,28 @@
+.special {
+    background-color: rgb(148 255 172);
+    padding: 10px;
+    color: purple;
+  }
+  body {
+    width: 90%;
+    max-width: 900px;
+    margin: 0 auto;
+    font:
+      0.9em/1.2 "Helvetica",
+      "Arial",
+      sans-serif;
+  }
+  
+  .box {
+    float: left;
+    margin: 15px;
+    width: 150px;
+    height: 150px;
+    border-radius: 5px;
+    background-color: rgb(207 232 220);
+    padding: 1em;
+  }
+  
+  .cleared {
+    clear: left;
+  }
