@@ -1,8 +1,28 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 function Todo(props) {
   const [isEditing, setIsEditing] = useState(false);
   const [newName, setNewName] = useState("");
+  const editFieldRef =  useRef(null);
+  const editButtonRef = useRef(null);
+
+  function usePrevious(value) {
+    const ref = useRef();
+    useEffect(() => {
+      ref.current = value;
+    });
+    return ref.current;
+  }
+
+  const wasEditing = usePrevious(isEditing);
+  useEffect(() => {
+    if (!wasEditing && isEditing) {
+      editFieldRef.current.focus();
+    }
+    if (wasEditing && !isEditing) {
+      editButtonRef.current.focus();
+    }
+  }, [wasEditing, isEditing]);
 
   function handleChange(event) {
     setNewName(event.target.value);
@@ -30,6 +50,7 @@ function Todo(props) {
           type="text"
           value={newName}
           onChange={handleChange}
+          ref={editFieldRef}
         />
       </div>
       <div className="btn-group">
@@ -69,6 +90,7 @@ function Todo(props) {
           type="button"
           className="btn"
           onClick={() => setIsEditing(true)}
+          ref={editButtonRef}
         >
           Edit <span className="visually-hidden">{props.name}</span>
         </button>
