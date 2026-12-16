@@ -4,12 +4,25 @@ import { MarkdownContent } from "@/components/MarkdownContent";
 import { ReadingProgress } from "@/components/ReadingProgress";
 import { ShareButton } from "@/components/ShareButton";
 import { TableOfContents } from "@/components/TableOfContents";
-import { getPublishedPosts, getToc } from "@/lib/posts";
 import { GiscusComments } from "@/components/GiscusComments";
+import { useQuery } from "@tanstack/react-query";
+import { getPostBySlug } from "@/api/posts";
+import { getToc } from "@/lib/posts";
+import { PostActions } from "@/components/PostActions";
+import { CommentSection } from "@/components/CommentSection";
 
 export function PostPage() {
   const { slug = "" } = useParams();
-  const post = getPublishedPosts().find((item) => item.slug === slug);
+  const {
+    data: post,
+    isPending,
+    isError,
+    error,
+  } = useQuery({
+    queryKey: ["posts", slug],
+    queryFn: () => getPostBySlug(slug),
+    enabled: slug.length > 0,
+  });
 
   useEffect(() => {
     document.title = post ? `${post.title} · 个人博客` : "未找到文章";
@@ -17,6 +30,18 @@ export function PostPage() {
       document.title = "个人博客";
     };
   }, [post?.title]);
+
+  if (isPending) {
+    return <p className="text-sm text-muted-foreground">正在加载文章…</p>;
+  }
+
+  if (isError) {
+    return (
+      <p className="text-sm text-destructive">
+        {error instanceof Error ? error.message : "文章加载失败"}
+      </p>
+    );
+  }
 
   if (!post) {
     return (
@@ -39,13 +64,15 @@ export function PostPage() {
           <div className="flex items-center justify-between gap-3">
             <p className="text-sm text-muted-foreground">{post.date}</p>
             <ShareButton />
+            <PostActions postId={post.id} />
           </div>
         </header>
         <div className="flex flex-col gap-8 lg:grid lg:grid-cols-[minmax(0,1fr)_12rem]">
           <TableOfContents items={getToc(post.content)} />
           <div className="space-y-10 lg:order-first">
             <MarkdownContent content={post.content} />
-            <GiscusComments />
+            <CommentSection postId={post.id} />
+            {/* <GiscusComments /> */}
           </div>
         </div>
       </article>

@@ -1261,4 +1261,1547 @@ pnpm deploy
 
 ---
 
+## 三、第二阶段（V2）：升级为 Supabase 动态博客
+
+V1 完成后，再按以下 6 步把数据源从本地 `.md` 升级为 Supabase：
+
+### V2 第 1 步：创建 Supabase 项目与数据库表 ✅
+
+要做的事：
+1. 在 Supabase 新建项目，获取 `VITE_SUPABASE_URL` 和 `VITE_SUPABASE_ANON_KEY`，写入 `.env.local`（不提交到 Git）。
+2. 在 SQL Editor 创建 4 张表并开启 RLS（Row Level Security）：
+   - `posts`（`id`、`slug` 唯一、`title`、`summary`、`content`、`tags`、`published`、`author_id`、`created_at`、`updated_at`）
+   - `comments`（`id`、`post_id`、`user_id`、`author_name`、`content`、`created_at`）
+   - `likes`（`post_id`、`user_id`，联合唯一索引防重复点赞）
+   - `bookmarks`（`post_id`、`user_id`，联合唯一索引防重复收藏）
+3. 配置 RLS 策略：所有人可读已发布文章与评论；仅作者可写/改/删文章；登录用户可增删自己的点赞、收藏与评论。
+
+完成标准：4 张表和 RLS 策略在 Supabase 控制台生效，手动插入 1 篇测试文章。
+
+第 1 步只在 Supabase 控制台里建项目和表，先不改博客代码。`.env.local` 里已有的 Giscus 配置保留，把 Supabase 的两行追加在后面。
+
+#### 1. 建项目并拿到两个公开配置
+
+1. 打开 [supabase.com/dashboard](https://supabase.com/dashboard)，新建一个项目，记下数据库密码。
+2. 进入 Project Settings → API Keys。
+3. 复制 **Project URL** 和 **anon public** key。anon key 会放进前端，用来在你稍后写的权限规则内访问数据库。不要复制 **service_role**，它能绕过所有权限，不能写进 `VITE_` 变量，也不能提交。
+
+在 `personal-blog/.env.local` 末尾加上：
+
+```bash
+VITE_SUPABASE_URL=https://你的项目ref.supabase.co
+VITE_SUPABASE_ANON_KEY=你的anon_key
+```
+
+改完后如果开发服务器正在跑，需要重启一次。这一步还不会用到这两个值。
+
+#### 2. 在 SQL Editor 里整段执行
+
+打开 Supabase 的 SQL Editor，新建查询，贴进去执行。四张表都会打开 RLS。没有对应策略时，浏览器里的匿名访问读不到、也写不进数据。
+
+```sql
+create table public.posts (
+  id uuid primary key default gen_random_uuid(),
+  slug text not null unique,
+  title text not null,
+  summary text not null default '',
+  content text not null default '',
+  tags text[] not null default '{}',
+  published boolean not null default false,
+  author_id uuid references auth.users (id) on delete set null,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table public.comments (
+  id uuid primary key default gen_random_uuid(),
+  post_id uuid not null references public.posts (id) on delete cascade,
+  user_id uuid not null references auth.users (id) on delete cascade,
+  author_name text not null default '',
+  content text not null,
+  created_at timestamptz not null default now()
+);
+
+create table public.likes (
+  post_id uuid not null references public.posts (id) on delete cascade,
+  user_id uuid not null references auth.users (id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (post_id, user_id)
+);
+
+create table public.bookmarks (
+  post_id uuid not null references public.posts (id) on delete cascade,
+  user_id uuid not null references auth.users (id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (post_id, user_id)
+);
+
+create index comments_post_id_idx on public.comments (post_id);
+
+alter table public.posts enable row level security;
+alter table public.comments enable row level security;
+alter table public.likes enable row level security;
+alter table public.bookmarks enable row level security;
+
+create policy "已发布文章所有人可读"
+  on public.posts for select
+  using (published = true or auth.uid() = author_id);
+
+create policy "登录用户只能以自己的身份写文章"
+  on public.posts for insert
+  to authenticated
+  with check (auth.uid() = author_id);
+
+create policy "作者可以修改自己的文章"
+  on public.posts for update
+  to authenticated
+  using (auth.uid() = author_id)
+  with check (auth.uid() = author_id);
+
+create policy "作者可以删除自己的文章"
+  on public.posts for delete
+  to authenticated
+  using (auth.uid() = author_id);
+
+create policy "评论所有人可读"
+  on public.comments for select
+  using (true);
+
+create policy "登录用户只能发表自己的评论"
+  on public.comments for insert
+  to authenticated
+  with check (auth.uid() = user_id);
+
+create policy "用户可以删除自己的评论"
+  on public.comments for delete
+  to authenticated
+  using (auth.uid() = user_id);
+
+create policy "点赞所有人可读"
+  on public.likes for select
+  using (true);
+
+create policy "登录用户只能给自己点赞"
+  on public.likes for insert
+  to authenticated
+  with check (auth.uid() = user_id);
+
+create policy "用户可以取消自己的点赞"
+  on public.likes for delete
+  to authenticated
+  using (auth.uid() = user_id);
+
+create policy "用户只能看自己的收藏"
+  on public.bookmarks for select
+  to authenticated
+  using (auth.uid() = user_id);
+
+create policy "登录用户只能收藏到自己名下"
+  on public.bookmarks for insert
+  to authenticated
+  with check (auth.uid() = user_id);
+
+create policy "用户可以取消自己的收藏"
+  on public.bookmarks for delete
+  to authenticated
+  using (auth.uid() = user_id);
+```
+
+`likes` 和 `bookmarks` 的主键是 `(post_id, user_id)`，同一个人不能对同一篇文章点两次赞或收藏两次。`author_id` 允许先空着，因为你还没做登录。第 2 步有了账号之后，从网页保存的文章会写上当前用户的 id，策略只允许本人修改和删除。
+
+#### 3. 插入一篇测试文章
+
+SQL Editor 使用项目管理员身份，不受上面的 RLS 限制，所以现在就能插入。Table Editor 里也可以手动加一行。
+
+```sql
+insert into public.posts (slug, title, summary, content, tags, published)
+values (
+  'hello-supabase',
+  '第一篇来自 Supabase 的文章',
+  '用来确认表和读取权限已经生效。',
+  E'## 写入成功\n\n如果首页以后能看到这篇，说明数据库已经接通。',
+  array['supabase'],
+  true
+);
+```
+
+#### 验证
+
+1. Table Editor 里能看到 `posts`、`comments`、`likes`、`bookmarks`。`posts` 中有 `hello-supabase`，`published` 为 true。
+2. 打开 `posts` → RLS policies，上面的四条策略都在。另外三张表也能看到对应策略。
+3. `.env.local` 里同时还有原来的 `VITE_GISCUS_*` 和这两行 Supabase 配置，且这个文件没有被 Git 跟踪。
+
+---
+
+### V2 第 2 步：接入 Supabase Auth 登录 ✅
+
+要做的事：
+1. 安装 `@supabase/supabase-js` 和 `@tanstack/react-query`，初始化 `src/lib/supabase.ts`。
+2. 写 `useAuth` Hook 监听 `supabase.auth.onAuthStateChange`，在顶栏显示登录/退出按钮与当前用户头像/邮箱。
+3. 完成 `/login` 页面（支持邮箱密码登录或 GitHub OAuth）。
+
+完成标准：用户可正常登录、退出，刷新页面后登录态保持。
+
+第 2 步先把邮箱登录做通。GitHub 登录要额外配 OAuth，放在最后，邮箱能登录、退出、刷新后仍在线，这一步就算完成。
+
+#### 1. 安装依赖
+
+在 `personal-blog` 目录执行：
+
+```bash
+pnpm add @supabase/supabase-js @tanstack/react-query
+```
+
+Supabase 控制台里先做两处设置，否则注册后登不进来：
+
+1. **Authentication → Sign In / Providers → Email** 保持开启。学习阶段把 **Confirm email** 关掉，注册完会直接拿到登录态。若保持开启，就要先去邮箱点确认链接。
+2. **Authentication → URL Configuration** 里，Site URL 填 `http://localhost:5173`。Redirect URLs 加上 `http://localhost:5173/**` 和 `https://liucf3995.github.io/my-personal-blog/**`。
+
+#### 2. `src/lib/supabase.ts`
+
+```ts
+import { createClient } from "@supabase/supabase-js";
+
+const url = import.meta.env.VITE_SUPABASE_URL;
+const key = import.meta.env.VITE_SUPABASE_ANON_KEY;
+
+if (!url || !key) {
+  throw new Error("缺少 VITE_SUPABASE_URL 或 VITE_SUPABASE_ANON_KEY");
+}
+
+export const supabase = createClient(url, key);
+```
+
+这里的 key 用 anon 或 Publishable key 都可以。Supabase 会把登录态存在浏览器的 `localStorage` 里，所以刷新后会话还在。
+
+#### 3. `src/hooks/useAuth.ts`
+
+```ts
+import { useEffect, useState } from "react";
+import type { Session } from "@supabase/supabase-js";
+import { supabase } from "@/lib/supabase";
+
+export function useAuth() {
+  const [session, setSession] = useState<Session | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    let active = true;
+
+    supabase.auth.getSession().then(({ data }) => {
+      if (!active) return;
+      setSession(data.session);
+      setLoading(false);
+    });
+
+    const { data } = supabase.auth.onAuthStateChange((_event, next) => {
+      setSession(next);
+      setLoading(false);
+    });
+
+    return () => {
+      active = false;
+      data.subscription.unsubscribe();
+    };
+  }, []);
+
+  return {
+    session,
+    user: session?.user ?? null,
+    loading,
+  };
+}
+```
+
+`getSession()` 负责刷新后的第一次读取。之后登录、退出都会走 `onAuthStateChange`。
+
+#### 4. `src/main.tsx` 包上 QueryClient
+
+这一步还不用它拉文章，先装上，下一步接 Supabase 数据时直接用。
+
+```tsx
+import { StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import "./index.css";
+import App from "./App.tsx";
+
+const queryClient = new QueryClient();
+
+createRoot(document.getElementById("root")!).render(
+  <StrictMode>
+    <QueryClientProvider client={queryClient}>
+      <App />
+    </QueryClientProvider>
+  </StrictMode>,
+);
+```
+
+#### 5. `src/pages/LoginPage.tsx`
+
+```tsx
+import { useState, type FormEvent } from "react";
+import { useNavigate } from "react-router-dom";
+import { supabase } from "@/lib/supabase";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+
+export function LoginPage() {
+  const navigate = useNavigate();
+  const [mode, setMode] = useState<"sign-in" | "sign-up">("sign-in");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+
+  async function handleSubmit(event: FormEvent) {
+    event.preventDefault();
+    setError("");
+    setMessage("");
+    setSubmitting(true);
+
+    if (mode === "sign-in") {
+      const { error: signInError } = await supabase.auth.signInWithPassword({
+        email,
+        password,
+      });
+      setSubmitting(false);
+      if (signInError) {
+        setError(signInError.message);
+        return;
+      }
+      navigate("/");
+      return;
+    }
+
+    const { data, error: signUpError } = await supabase.auth.signUp({
+      email,
+      password,
+    });
+    setSubmitting(false);
+    if (signUpError) {
+      setError(signUpError.message);
+      return;
+    }
+    if (data.session) {
+      navigate("/");
+      return;
+    }
+    setMessage("注册成功。请到邮箱确认后再登录。");
+  }
+
+  return (
+    <form onSubmit={handleSubmit} className="mx-auto max-w-sm space-y-4">
+      <h1 className="text-2xl font-bold">
+        {mode === "sign-in" ? "登录" : "注册"}
+      </h1>
+      <Input
+        type="email"
+        required
+        placeholder="邮箱"
+        value={email}
+        onChange={(event) => setEmail(event.target.value)}
+      />
+      <Input
+        type="password"
+        required
+        minLength={6}
+        placeholder="密码，至少 6 位"
+        value={password}
+        onChange={(event) => setPassword(event.target.value)}
+      />
+      {error && <p className="text-sm text-destructive">{error}</p>}
+      {message && <p className="text-sm text-muted-foreground">{message}</p>}
+      <Button type="submit" disabled={submitting}>
+        {submitting ? "提交中…" : mode === "sign-in" ? "登录" : "注册"}
+      </Button>
+      <button
+        type="button"
+        className="block text-sm text-muted-foreground underline"
+        onClick={() => {
+          setMode(mode === "sign-in" ? "sign-up" : "sign-in");
+          setError("");
+          setMessage("");
+        }}
+      >
+        {mode === "sign-in" ? "没有账号？去注册" : "已有账号？去登录"}
+      </button>
+    </form>
+  );
+}
+```
+
+在 `App.tsx` 的布局路由里加上：
+
+```tsx
+import { LoginPage } from "@/pages/LoginPage";
+
+<Route path="login" element={<LoginPage />} />
+```
+
+#### 6. 顶栏显示邮箱和退出
+
+`BlogLayout.tsx` 里，主题按钮左边加上这段：
+
+```tsx
+import { Link } from "react-router-dom";
+import { supabase } from "@/lib/supabase";
+import { useAuth } from "@/hooks/useAuth";
+
+const { user, loading } = useAuth();
+const email = user?.email ?? "";
+const initial = email.slice(0, 1).toUpperCase();
+```
+
+```tsx
+{loading ? null : user ? (
+  <div className="flex items-center gap-2 text-sm">
+    <span className="flex size-7 items-center justify-center rounded-full bg-muted text-xs">
+      {initial}
+    </span>
+    <span className="hidden text-muted-foreground sm:inline">{email}</span>
+    <Button
+      variant="outline"
+      size="sm"
+      onClick={() => supabase.auth.signOut()}
+    >
+      退出
+    </Button>
+  </div>
+) : (
+  <Button variant="outline" size="sm" render={<Link to="/login" />}>
+    登录
+  </Button>
+)}
+```
+
+这个 `Button` 来自 Base UI。如果 `render` 类型报错，改成普通链接：
+
+```tsx
+<Link to="/login" className="text-sm underline">
+  登录
+</Link>
+```
+
+邮箱用户没有头像地址，所以用邮箱首字母做圆标。
+
+#### 7. 可选：GitHub 登录
+
+邮箱流程通过后再做。在 GitHub → Settings → Developer settings → OAuth Apps 新建应用：
+
+- Homepage URL：`http://localhost:5173`
+- Authorization callback URL：`https://你的项目ref.supabase.co/auth/v1/callback`
+
+把 Client ID 和 Client Secret 填进 Supabase 的 **Authentication → Providers → GitHub**。登录页再加一个按钮，放在 `src/pages/LoginPage.tsx` 里，不要放进 `handleSubmit`。`handleSubmit` 只处理邮箱和密码。这段是另一个按钮的点击函数。
+
+在 `handleSubmit` 后面、`return` 前面加这个函数：
+
+```tsx
+async function signInWithGitHub() {
+  setError("");
+  const { error: oauthError } = await supabase.auth.signInWithOAuth({
+    provider: "github",
+    options: {
+      redirectTo: new URL(import.meta.env.BASE_URL, window.location.origin).toString(),
+    },
+  });
+  if (oauthError) setError(oauthError.message);
+}
+```
+
+然后在表单里，提交按钮和「没有账号？去注册」之间加一个按钮：
+
+```tsx
+<Button type="button" variant="outline" onClick={signInWithGitHub}>
+  使用 GitHub 登录
+</Button>
+```
+
+`type="button"` 必须写上。不写的话，它在 `<form>` 里会被当成提交，又去走邮箱登录。
+
+点下去后页面会离开本站，跳到 GitHub 授权，再跳回 Supabase，最后回到 `redirectTo` 那个地址。本地开发时就是 `http://localhost:5173/`。顶栏的 `useAuth` 会在跳回后读到会话，不用在这个函数里再调用 `navigate`。
+
+#### 验证
+
+1. `pnpm exec tsc --noEmit` 通过，然后 `pnpm dev`。
+2. 打开 `/login`，用邮箱注册。关掉了邮箱确认时，应直接回到首页，顶栏出现首字母、邮箱和「退出」。
+3. 点「退出」，顶栏变回「登录」。
+4. 再登录一次，刷新页面。邮箱还在，说明会话从 `localStorage` 恢复了。
+
+---
+
+### V2 第 3 步：文章读取切换为 TanStack Query + Supabase ✅
+
+要做的事：
+1. 封装 `src/api/posts.ts`（`getPublishedPosts`、`getPostBySlug`）。
+2. `HomePage` 和 `PostDetailPage` 改用 `useQuery` 拉取 Supabase 数据，保留 V1 的标签筛选、搜索、目录、代码高亮和阅读进度。
+
+完成标准：首页和详情页展示的是 Supabase 数据库里的文章。
+
+第 3 步只改文章的来源。首页和详情页改成请求 Supabase 里 `published = true` 的行。标签筛选、搜索、目录、代码高亮和阅读进度都留着。本地 `src/content/posts` 里的文章不会再出现在页面上，除非你把它们插进 `posts` 表。
+
+`src/main.tsx` 里还没有 `QueryClientProvider`。`useQuery` 必须包在它里面，否则页面会直接报错。先把它加上。
+
+#### 1. `src/main.tsx`
+
+```tsx
+import { StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import "./index.css";
+import App from "./App.tsx";
+
+const queryClient = new QueryClient();
+
+createRoot(document.getElementById("root")!).render(
+  <StrictMode>
+    <QueryClientProvider client={queryClient}>
+      <App />
+    </QueryClientProvider>
+  </StrictMode>,
+);
+```
+
+#### 2. `src/api/posts.ts`
+
+数据库里是 `created_at` 和 `published`，页面仍使用原来的 `Post` 类型。在这里做一次转换：`created_at` 变成 `date`，未发布变成 `draft`。
+
+```ts
+import { supabase } from "@/lib/supabase";
+import type { Post } from "@/types/blog";
+
+const columns = "slug, title, summary, content, tags, published, created_at";
+
+interface PostRow {
+  slug: string;
+  title: string;
+  summary: string;
+  content: string;
+  tags: string[] | null;
+  published: boolean;
+  created_at: string;
+}
+
+function toPost(row: PostRow): Post {
+  const date = new Date(row.created_at);
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return {
+    slug: row.slug,
+    title: row.title,
+    summary: row.summary,
+    content: row.content,
+    tags: row.tags ?? [],
+    draft: !row.published,
+    date: `${date.getFullYear()}-${month}-${day}`,
+  };
+}
+
+export async function getPublishedPosts(): Promise<Post[]> {
+  const { data, error } = await supabase
+    .from("posts")
+    .select(columns)
+    .eq("published", true)
+    .order("created_at", { ascending: false });
+
+  if (error) throw error;
+  return (data ?? []).map(toPost);
+}
+
+export async function getPostBySlug(slug: string): Promise<Post | null> {
+  const { data, error } = await supabase
+    .from("posts")
+    .select(columns)
+    .eq("slug", slug)
+    .eq("published", true)
+    .maybeSingle();
+
+  if (error) throw error;
+  return data ? toPost(data) : null;
+}
+```
+
+#### 3. 首页改为 `useQuery`
+
+`HomePage.tsx` 顶部的导入换成：
+
+```tsx
+import { useQuery } from "@tanstack/react-query";
+import { Link, useSearchParams } from "react-router-dom";
+import { getPublishedPosts } from "@/api/posts";
+```
+
+组件里原来的 `const posts = getPublishedPosts();` 换成：
+
+```tsx
+const {
+  data: posts = [],
+  isPending,
+  isError,
+  error,
+} = useQuery({
+  queryKey: ["posts"],
+  queryFn: getPublishedPosts,
+});
+```
+
+在 `return` 里、标题那一块后面，先处理加载和失败。筛选逻辑不用改，它仍然作用在 `posts` 上。
+
+```tsx
+{isPending && <p className="text-sm text-muted-foreground">正在加载文章…</p>}
+{isError && (
+  <p className="text-sm text-destructive">
+    {error instanceof Error ? error.message : "文章加载失败"}
+  </p>
+)}
+```
+
+原来的 `{filtered.length === 0 ? ...}` 改成加载结束后再判断：
+
+```tsx
+{!isPending && !isError && filtered.length === 0 ? (
+  <p className="text-sm text-muted-foreground">没有匹配的文章。</p>
+) : null}
+{!isPending && !isError && filtered.length > 0 ? (
+  <ul className="space-y-3">{/* 原来的卡片列表 */}</ul>
+) : null}
+```
+
+#### 4. 详情页改为按 slug 查询
+
+`PostPage.tsx` 的导入改为：
+
+```tsx
+import { useQuery } from "@tanstack/react-query";
+import { getPostBySlug } from "@/api/posts";
+import { getToc } from "@/lib/posts";
+```
+
+`getToc` 继续用本地那个函数，它只解析 Markdown 标题，不关心文章存在哪里。
+
+用下面这段替换原来的 `const post = getPublishedPosts().find(...)`，并在 `if (!post)` 之前加上加载和错误：
+
+```tsx
+const {
+  data: post,
+  isPending,
+  isError,
+  error,
+} = useQuery({
+  queryKey: ["posts", slug],
+  queryFn: () => getPostBySlug(slug),
+  enabled: slug.length > 0,
+});
+
+if (isPending) {
+  return <p className="text-sm text-muted-foreground">正在加载文章…</p>;
+}
+
+if (isError) {
+  return (
+    <p className="text-sm text-destructive">
+      {error instanceof Error ? error.message : "文章加载失败"}
+    </p>
+  );
+}
+```
+
+后面的 `if (!post)`、目录、`MarkdownContent`、阅读进度和 Giscus 保持不变。`useEffect` 里的 `post?.title` 也仍然有效。
+
+#### 验证
+
+1. `pnpm exec tsc --noEmit` 通过后执行 `pnpm dev`。
+2. 首页应出现数据库里的 `hello-supabase`，不再出现「用 Vite 搭一个博客」这些本地 Markdown。
+3. 点进这篇文章，能看到 `## 写入成功` 被渲染成标题，目录可以跳转。
+4. 搜索 `Supabase`，或者点标签 `supabase`，列表会缩小。刷新后地址栏里的 `q` 和 `tag` 还在。
+5. 打开 `/posts/不存在的-slug`，显示「没有这篇文章」。
+
+
+#### 报错
+
+##### 访问云端接口报错 403
+
+```
+GET https://iolpnzopfodldbufmqaq.supabase.co/rest/v1/posts?select=slug%2Ctitle%2Csummary%2Ccontent%2Ctags%2Cpublished%2Ccreated_at&published=eq.true&order=created_at.desc 403
+
+```
+
+```
+{
+    "code": "42501",
+    "details": null,
+    "hint": "Grant the required privileges to the current role with: GRANT SELECT ON public.posts TO authenticated;",
+    "message": "permission denied for table posts"
+}
+```
+
+原因 ：表的访问权限（GRANT）或 RLS 策略未生效
+如果 Response 里写着 `permission denied for table posts`（code `42501`）：
+- 在 Supabase **SQL Editor** 里执行下面语句，补上 `anon` 和 `authenticated` 角色的查询/操作权限：
+
+```sql
+grant usage on schema public to anon, authenticated;
+grant select on public.posts, public.comments, public.likes to anon;
+grant select, insert, update, delete on public.posts, public.comments, public.likes, public.bookmarks to authenticated;
+```
+
+（有 RLS 兜底，表级 `grant` 只是允许角色进入 RLS 策略检查，实际能不能读/写仍然由你在 V2 第 1 步建的 RLS 策略控制。）
+
+---
+
+### V2 第 4 步：网页端文章发布与编辑（作者后台） ✅
+
+要做的事：
+1. 新建 `/admin/posts`（文章管理列表，可看到草稿和已发布文章，支持发布/下架/删除）。
+2. 新建 `/admin/editor` 和 `/admin/editor/:slug`：左右分栏（左侧编辑标题、slug、摘要、标签、Markdown 正文；右侧实时复用 `MarkdownContent` 预览），支持保存草稿和立即发布。
+3. 非作者账号访问后台时重定向回首页。
+
+完成标准：登录后可在网页里新建文章、修改已有文章、切换草稿/发布状态，首页实时生效。
+
+第 4 步给作者加上网页端后台和 Markdown 编辑器。所有写操作（新建、修改、发布/下架、删除）都会走 Supabase RLS 校验（`auth.uid() = author_id`），前端再加一层 `RequireAuthor` 路由守卫把非作者重定向回首页。
+
+#### 1. 在 `.env.local` 里指定作者邮箱（可选但推荐）
+
+在 `personal-blog/.env.local` 末尾加上你用来登录写文章的邮箱（改完重启 `pnpm dev`）：
+
+```bash
+VITE_AUTHOR_EMAIL=你的登录邮箱
+```
+
+如果没配这个变量，默认**所有已登录用户**都可以进入 `/admin` 管理自己名下的文章；配了之后，只有这个邮箱能进后台。
+
+---
+
+#### 2. 扩展 `src/api/posts.ts`
+
+保留已有的 `getPublishedPosts` 和 `getPostBySlug`，在文件末尾追加后台需要的 6 个函数（先确保顶部 `columns` 包含 `id`）：
+
+```ts
+// 把原来的 columns 改成带 id：
+const columns = "id, slug, title, summary, content, tags, published, created_at";
+
+// PostRow 也加上 id: string;
+// 同时给后台单独导出一个带 id 的类型：
+export interface AdminPost extends Post {
+  id: string;
+}
+
+function toAdminPost(row: PostRow): AdminPost {
+  return { id: row.id, ...toPost(row) };
+}
+
+export interface PostInput {
+  slug: string;
+  title: string;
+  summary: string;
+  content: string;
+  tags: string[];
+  published: boolean;
+}
+
+export async function getMyPosts(authorId: string): Promise<AdminPost[]> {
+  const { data, error } = await supabase
+    .from("posts")
+    .select(columns)
+    .eq("author_id", authorId)
+    .order("created_at", { ascending: false });
+
+  if (error) throw error;
+  return (data ?? []).map(toAdminPost);
+}
+
+export async function getMyPostBySlug(
+  slug: string,
+  authorId: string
+): Promise<AdminPost | null> {
+  const { data, error } = await supabase
+    .from("posts")
+    .select(columns)
+    .eq("slug", slug)
+    .eq("author_id", authorId)
+    .maybeSingle();
+
+  if (error) throw error;
+  return data ? toAdminPost(data) : null;
+}
+
+export async function createPost(input: PostInput, authorId: string) {
+  const { error } = await supabase.from("posts").insert({
+    ...input,
+    author_id: authorId,
+  });
+  if (error) throw error;
+}
+
+export async function updatePost(id: string, input: PostInput) {
+  const { error } = await supabase
+    .from("posts")
+    .update({ ...input, updated_at: new Date().toISOString() })
+    .eq("id", id);
+  if (error) throw error;
+}
+
+export async function togglePostPublished(id: string, published: boolean) {
+  const { error } = await supabase
+    .from("posts")
+    .update({ published, updated_at: new Date().toISOString() })
+    .eq("id", id);
+  if (error) throw error;
+}
+
+export async function deletePost(id: string) {
+  const { error } = await supabase.from("posts").delete().eq("id", id);
+  if (error) throw error;
+}
+```
+
+> 之前 V2 第 1 步手动插入的 `hello-supabase` 的 `author_id` 是 `null`，所以不会出现在「我的文章」列表里；你新建的文章都会自动带上当前用户的 `author_id`。
+
+---
+
+#### 3. 新建作者路由守卫 `src/components/RequireAuthor.tsx`
+
+```tsx
+import { Navigate, Outlet } from "react-router-dom";
+import { useAuth } from "@/hooks/useAuth";
+
+export function isAuthorEmail(email?: string | null) {
+  const allowed = import.meta.env.VITE_AUTHOR_EMAIL?.trim().toLowerCase();
+  if (!email) return false;
+  if (!allowed) return true;
+  return email.toLowerCase() === allowed;
+}
+
+export function RequireAuthor() {
+  const { user, loading } = useAuth();
+
+  if (loading) {
+    return <p className="text-sm text-muted-foreground">正在校验权限…</p>;
+  }
+
+  if (!user || !isAuthorEmail(user.email)) {
+    return <Navigate to="/" replace />;
+  }
+
+  return <Outlet />;
+}
+```
+
+---
+
+#### 4. 新建后台文章管理页 `src/pages/AdminPostsPage.tsx`
+
+```tsx
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
+import { deletePost, getMyPosts, togglePostPublished } from "@/api/posts";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardHeader, CardTitle } from "@/components/ui/card";
+import { useAuth } from "@/hooks/useAuth";
+
+export function AdminPostsPage() {
+  const { user } = useAuth();
+  const queryClient = useQueryClient();
+
+  const { data: posts = [], isPending } = useQuery({
+    queryKey: ["admin-posts", user?.id],
+    queryFn: () => getMyPosts(user!.id),
+    enabled: Boolean(user),
+  });
+
+  const invalidate = () => {
+    queryClient.invalidateQueries({ queryKey: ["admin-posts"] });
+    queryClient.invalidateQueries({ queryKey: ["posts"] });
+  };
+
+  const toggleMutation = useMutation({
+    mutationFn: ({ id, published }: { id: string; published: boolean }) =>
+      togglePostPublished(id, published),
+    onSuccess: invalidate,
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: deletePost,
+    onSuccess: invalidate,
+  });
+
+  return (
+    <div className="space-y-6">
+      <div className="flex items-center justify-between">
+        <h1 className="text-2xl font-bold">文章管理</h1>
+        <Button render={<Link to="/admin/editor" />}>新建文章</Button>
+      </div>
+
+      {isPending && <p className="text-sm text-muted-foreground">加载中…</p>}
+
+      {!isPending && posts.length === 0 && (
+        <p className="text-sm text-muted-foreground">还没有文章，点击右上角新建一篇吧。</p>
+      )}
+
+      <ul className="space-y-3">
+        {posts.map((post) => (
+          <li key={post.id}>
+            <Card>
+              <CardHeader className="flex-row items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <CardTitle>{post.title}</CardTitle>
+                    <Badge variant={post.draft ? "outline" : "default"}>
+                      {post.draft ? "草稿" : "已发布"}
+                    </Badge>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    /{post.slug} · {post.date}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    render={<Link to={`/admin/editor/${post.slug}`} />}
+                  >
+                    编辑
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={toggleMutation.isPending}
+                    onClick={() =>
+                      toggleMutation.mutate({ id: post.id, published: post.draft })
+                    }
+                  >
+                    {post.draft ? "发布" : "下架"}
+                  </Button>
+                  <Button
+                    variant="destructive"
+                    size="sm"
+                    disabled={deleteMutation.isPending}
+                    onClick={() => {
+                      if (window.confirm(`确定删除《${post.title}》？`)) {
+                        deleteMutation.mutate(post.id);
+                      }
+                    }}
+                  >
+                    删除
+                  </Button>
+                </div>
+              </CardHeader>
+            </Card>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+```
+
+---
+
+#### 5. 新建左右分栏编辑器 `src/pages/AdminEditorPage.tsx`
+
+左侧编辑字段和 Markdown 正文，右侧直接复用 V1 写好的 `MarkdownContent` 实时预览。
+
+```tsx
+import { useEffect, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useNavigate, useParams } from "react-router-dom";
+import { createPost, getMyPostBySlug, updatePost } from "@/api/posts";
+import { MarkdownContent } from "@/components/MarkdownContent";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { useAuth } from "@/hooks/useAuth";
+
+export function AdminEditorPage() {
+  const { slug: editingSlug } = useParams();
+  const isEditing = Boolean(editingSlug);
+  const { user } = useAuth();
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+
+  const { data: existing, isPending } = useQuery({
+    queryKey: ["admin-post", editingSlug, user?.id],
+    queryFn: () => getMyPostBySlug(editingSlug!, user!.id),
+    enabled: isEditing && Boolean(user),
+  });
+
+  const [title, setTitle] = useState("");
+  const [slug, setSlug] = useState("");
+  const [summary, setSummary] = useState("");
+  const [tagsText, setTagsText] = useState("");
+  const [content, setContent] = useState("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!existing) return;
+    setTitle(existing.title);
+    setSlug(existing.slug);
+    setSummary(existing.summary);
+    setTagsText(existing.tags.join(", "));
+    setContent(existing.content);
+  }, [existing]);
+
+  const saveMutation = useMutation({
+    mutationFn: async (published: boolean) => {
+      const cleanSlug = slug.trim();
+      const cleanTitle = title.trim();
+      if (!cleanTitle || !cleanSlug) {
+        throw new Error("标题和 slug 不能为空");
+      }
+      const tags = tagsText
+        .split(/[,，]/)
+        .map((t) => t.trim())
+        .filter(Boolean);
+
+      const payload = {
+        title: cleanTitle,
+        slug: cleanSlug,
+        summary: summary.trim(),
+        content,
+        tags,
+        published,
+      };
+
+      if (existing) {
+        await updatePost(existing.id, payload);
+      } else {
+        await createPost(payload, user!.id);
+      }
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["admin-posts"] });
+      queryClient.invalidateQueries({ queryKey: ["posts"] });
+      navigate("/admin/posts");
+    },
+    onError: (err) => {
+      setError(err instanceof Error ? err.message : "保存失败");
+    },
+  });
+
+  if (isEditing && isPending) {
+    return <p className="text-sm text-muted-foreground">正在加载文章…</p>;
+  }
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-2xl font-bold">
+          {isEditing ? "编辑文章" : "新建文章"}
+        </h1>
+        <div className="flex items-center gap-2">
+          <Button
+            variant="outline"
+            disabled={saveMutation.isPending}
+            onClick={() => {
+              setError("");
+              saveMutation.mutate(false);
+            }}
+          >
+            保存草稿
+          </Button>
+          <Button
+            disabled={saveMutation.isPending}
+            onClick={() => {
+              setError("");
+              saveMutation.mutate(true);
+            }}
+          >
+            立即发布
+          </Button>
+        </div>
+      </div>
+
+      {error && <p className="text-sm text-destructive">{error}</p>}
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <div className="space-y-3">
+          <Input
+            placeholder="文章标题"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+          />
+          <Input
+            placeholder="URL slug（如 my-first-post）"
+            value={slug}
+            onChange={(e) => setSlug(e.target.value)}
+          />
+          <Input
+            placeholder="摘要"
+            value={summary}
+            onChange={(e) => setSummary(e.target.value)}
+          />
+          <Input
+            placeholder="标签（用逗号分隔，如 react, supabase）"
+            value={tagsText}
+            onChange={(e) => setTagsText(e.target.value)}
+          />
+          <textarea
+            className="min-h-96 w-full rounded-lg border border-input bg-transparent p-3 font-mono text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
+            placeholder="使用 Markdown 编写正文…"
+            value={content}
+            onChange={(e) => setContent(e.target.value)}
+          />
+        </div>
+
+        <div className="rounded-lg border p-4">
+          <p className="mb-4 text-xs font-medium text-muted-foreground">实时预览</p>
+          <h2 className="text-2xl font-bold">{title || "无标题"}</h2>
+          <MarkdownContent content={content || "*暂无内容*"} />
+        </div>
+      </div>
+    </div>
+  );
+}
+```
+
+---
+
+#### 6. 挂载路由与顶栏入口
+
+1. **`src/App.tsx`** 在 `<Route element={<BlogLayout />}>` 里加入受保护的后台路由：
+
+```tsx
+import { RequireAuthor } from "@/components/RequireAuthor";
+import { AdminPostsPage } from "@/pages/AdminPostsPage";
+import { AdminEditorPage } from "@/pages/AdminEditorPage";
+
+// 放在 <Route element={<BlogLayout />}> 内部：
+<Route element={<RequireAuthor />}>
+  <Route path="admin/posts" element={<AdminPostsPage />} />
+  <Route path="admin/editor" element={<AdminEditorPage />} />
+  <Route path="admin/editor/:slug" element={<AdminEditorPage />} />
+</Route>
+```
+
+2. **`src/layouts/BlogLayout.tsx`** 在 `<nav>` 里，当作者已登录时显示「管理」入口：
+
+```tsx
+import { isAuthorEmail } from "@/components/RequireAuthor";
+
+// 在 <nav> 的 links.map(...) 后面加：
+{user && isAuthorEmail(user.email) && (
+  <NavLink
+    to="/admin/posts"
+    className={({ isActive }) =>
+      isActive ? "text-foreground" : "text-muted-foreground"
+    }
+  >
+    管理
+  </NavLink>
+)}
+```
+
+---
+
+#### 验证
+
+1. `pnpm exec tsc --noEmit` 通过。
+2. 未登录时直接访问 `/admin/posts`，应自动跳回首页 `/`。
+3. 登录后顶栏出现「管理」，点击进入 `/admin/posts` → 点「新建文章」。
+4. 输入标题、slug、标签和 Markdown 正文，确认右侧实时预览正常；点「保存草稿」，回到首页确认草稿不显示。
+5. 在 `/admin/posts` 点「发布」，回到首页确认新文章立即出现；点「编辑」修改内容并重新发布，详情页同步更新。
+
+---
+
+### V2 第 5 步：真实点赞、收藏与自有评论
+
+要做的事：
+1. 文章页接入点赞按钮（展示点赞数，登录用户可点赞/取消，用 `useMutation` + `invalidateQueries` 或乐观更新）。
+2. 文章页接入收藏按钮，并在 `/bookmarks` 页面展示当前用户的收藏列表。
+3. 用 Supabase `comments` 表实现自有评论区（发表评论、删除自己的评论），替换或并行于 Giscus。
+
+完成标准：不同浏览器/设备打开同一篇文章，看到的是同一份点赞数和评论列表；同一用户无法重复点赞。
+
+第 5 步把点赞、收藏和评论存进 Supabase。同一篇文章在不同浏览器里看到的是同一份数字。点赞和收藏的主键是 `(post_id, user_id)`，同一个人不能对一篇文章点两次。
+
+公开文章现在的 `Post` 类型里没有 `id`，而这三张表都用文章的 uuid。先把 `id` 加回去。
+
+#### 1. 让文章带上 `id`
+
+`src/types/blog.ts` 的 `Post` 加上：
+
+```ts
+id: string;
+```
+
+`src/api/posts.ts` 的 `toPost` 返回值里加上 `id: row.id`。`getPostBySlug` 不用改查询，它已经选了 `id`。
+
+#### 2. `src/api/engagement.ts`
+
+```ts
+import { supabase } from "@/lib/supabase";
+
+export async function getLikeState(postId: string, userId?: string) {
+  const { count, error } = await supabase
+    .from("likes")
+    .select("*", { count: "exact", head: true })
+    .eq("post_id", postId);
+  if (error) throw error;
+
+  let liked = false;
+  if (userId) {
+    const { data, error: mineError } = await supabase
+      .from("likes")
+      .select("post_id")
+      .eq("post_id", postId)
+      .eq("user_id", userId)
+      .maybeSingle();
+    if (mineError) throw mineError;
+    liked = Boolean(data);
+  }
+
+  return { count: count ?? 0, liked };
+}
+
+export async function addLike(postId: string, userId: string) {
+  const { error } = await supabase.from("likes").insert({ post_id: postId, user_id: userId });
+  if (error) throw error;
+}
+
+export async function removeLike(postId: string, userId: string) {
+  const { error } = await supabase
+    .from("likes")
+    .delete()
+    .eq("post_id", postId)
+    .eq("user_id", userId);
+  if (error) throw error;
+}
+
+export async function getBookmarkState(postId: string, userId?: string) {
+  if (!userId) return false;
+  const { data, error } = await supabase
+    .from("bookmarks")
+    .select("post_id")
+    .eq("post_id", postId)
+    .eq("user_id", userId)
+    .maybeSingle();
+  if (error) throw error;
+  return Boolean(data);
+}
+
+export async function addBookmark(postId: string, userId: string) {
+  const { error } = await supabase
+    .from("bookmarks")
+    .insert({ post_id: postId, user_id: userId });
+  if (error) throw error;
+}
+
+export async function removeBookmark(postId: string, userId: string) {
+  const { error } = await supabase
+    .from("bookmarks")
+    .delete()
+    .eq("post_id", postId)
+    .eq("user_id", userId);
+  if (error) throw error;
+}
+
+export interface BookmarkItem {
+  slug: string;
+  title: string;
+  summary: string;
+}
+
+export async function getMyBookmarks(userId: string): Promise<BookmarkItem[]> {
+  const { data, error } = await supabase
+    .from("bookmarks")
+    .select("posts(slug, title, summary)")
+    .eq("user_id", userId)
+    .order("created_at", { ascending: false });
+  if (error) throw error;
+
+  return (data ?? []).flatMap((row) => {
+    const post = row.posts as BookmarkItem | null;
+    return post ? [post] : [];
+  });
+}
+
+export interface CommentItem {
+  id: string;
+  user_id: string;
+  author_name: string;
+  content: string;
+  created_at: string;
+}
+
+export async function getComments(postId: string): Promise<CommentItem[]> {
+  const { data, error } = await supabase
+    .from("comments")
+    .select("id, user_id, author_name, content, created_at")
+    .eq("post_id", postId)
+    .order("created_at", { ascending: true });
+  if (error) throw error;
+  return data ?? [];
+}
+
+export async function addComment(postId: string, userId: string, authorName: string, content: string) {
+  const { error } = await supabase.from("comments").insert({
+    post_id: postId,
+    user_id: userId,
+    author_name: authorName,
+    content,
+  });
+  if (error) throw error;
+}
+
+export async function deleteComment(id: string) {
+  const { error } = await supabase.from("comments").delete().eq("id", id);
+  if (error) throw error;
+}
+```
+
+收藏只有本人能读，这是之前的 RLS 定的。点赞所有人都能读，所以数字在未登录时也能显示。
+
+#### 3. `src/components/PostActions.tsx`
+
+```tsx
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
+import {
+  addBookmark,
+  addLike,
+  getBookmarkState,
+  getLikeState,
+  removeBookmark,
+  removeLike,
+} from "@/api/engagement";
+import { Button } from "@/components/ui/button";
+import { useAuth } from "@/hooks/useAuth";
+
+export function PostActions({ postId }: { postId: string }) {
+  const { user } = useAuth();
+  const queryClient = useQueryClient();
+
+  const likes = useQuery({
+    queryKey: ["likes", postId, user?.id],
+    queryFn: () => getLikeState(postId, user?.id),
+  });
+  const bookmark = useQuery({
+    queryKey: ["bookmark", postId, user?.id],
+    queryFn: () => getBookmarkState(postId, user?.id),
+  });
+
+  const likeMutation = useMutation({
+    mutationFn: async () => {
+      if (!user) return;
+      if (likes.data?.liked) await removeLike(postId, user.id);
+      else await addLike(postId, user.id);
+    },
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["likes", postId] }),
+  });
+
+  const bookmarkMutation = useMutation({
+    mutationFn: async () => {
+      if (!user) return;
+      if (bookmark.data) await removeBookmark(postId, user.id);
+      else await addBookmark(postId, user.id);
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["bookmark", postId] });
+      queryClient.invalidateQueries({ queryKey: ["bookmarks", user?.id] });
+    },
+  });
+
+  if (!user) {
+    return (
+      <p className="text-sm text-muted-foreground">
+        {likes.data?.count ?? 0} 人点赞 · <Link to="/login" className="underline">登录后可以点赞和收藏</Link>
+      </p>
+    );
+  }
+
+  return (
+    <div className="flex gap-2">
+      <Button
+        variant={likes.data?.liked ? "default" : "outline"}
+        size="sm"
+        disabled={likeMutation.isPending}
+        onClick={() => likeMutation.mutate()}
+      >
+        {likes.data?.liked ? "已赞" : "点赞"} {likes.data?.count ?? 0}
+      </Button>
+      <Button
+        variant={bookmark.data ? "default" : "outline"}
+        size="sm"
+        disabled={bookmarkMutation.isPending}
+        onClick={() => bookmarkMutation.mutate()}
+      >
+        {bookmark.data ? "已收藏" : "收藏"}
+      </Button>
+    </div>
+  );
+}
+```
+
+点成功后用 `invalidateQueries` 重新拉一次。数据库主键会挡住重复插入，所以同一个账号再点一次会变成取消，而不是再加一。
+
+#### 4. `src/components/CommentSection.tsx`
+
+用这段替换文章页里的 `<GiscusComments />`。Giscus 可以留着，两套评论会同时出现。自有评论区已经能完成这一步，把 Giscus 那一行去掉即可。
+
+```tsx
+import { useState, type FormEvent } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
+import { addComment, deleteComment, getComments } from "@/api/engagement";
+import { Button } from "@/components/ui/button";
+import { useAuth } from "@/hooks/useAuth";
+
+export function CommentSection({ postId }: { postId: string }) {
+  const { user } = useAuth();
+  const queryClient = useQueryClient();
+  const [content, setContent] = useState("");
+  const [error, setError] = useState("");
+
+  const comments = useQuery({
+    queryKey: ["comments", postId],
+    queryFn: () => getComments(postId),
+  });
+
+  const createMutation = useMutation({
+    mutationFn: () =>
+      addComment(postId, user!.id, user!.email ?? "读者", content.trim()),
+    onSuccess: () => {
+      setContent("");
+      queryClient.invalidateQueries({ queryKey: ["comments", postId] });
+    },
+    onError: (err) => setError(err instanceof Error ? err.message : "评论失败"),
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: deleteComment,
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["comments", postId] }),
+  });
+
+  function handleSubmit(event: FormEvent) {
+    event.preventDefault();
+    setError("");
+    if (!content.trim()) return;
+    createMutation.mutate();
+  }
+
+  return (
+    <section className="space-y-4 border-t pt-8">
+      <h2 className="text-lg font-semibold">评论</h2>
+      {comments.isPending && <p className="text-sm text-muted-foreground">正在加载评论…</p>}
+      <ul className="space-y-3">
+        {(comments.data ?? []).map((comment) => (
+          <li key={comment.id} className="rounded-lg border px-3 py-2">
+            <div className="flex items-center justify-between gap-3">
+              <p className="text-sm font-medium">{comment.author_name}</p>
+              {user?.id === comment.user_id && (
+                <button
+                  type="button"
+                  className="text-xs text-muted-foreground underline"
+                  onClick={() => deleteMutation.mutate(comment.id)}
+                >
+                  删除
+                </button>
+              )}
+            </div>
+            <p className="mt-1 text-sm">{comment.content}</p>
+          </li>
+        ))}
+      </ul>
+      {user ? (
+        <form onSubmit={handleSubmit} className="space-y-2">
+          <textarea
+            className="min-h-24 w-full rounded-lg border border-input bg-transparent p-3 text-sm outline-none"
+            value={content}
+            onChange={(event) => setContent(event.target.value)}
+            placeholder="写下评论"
+          />
+          {error && <p className="text-sm text-destructive">{error}</p>}
+          <Button type="submit" size="sm" disabled={createMutation.isPending}>
+            发表
+          </Button>
+        </form>
+      ) : (
+        <Link to="/login" className="text-sm underline">
+          登录后发表评论
+        </Link>
+      )}
+    </section>
+  );
+}
+```
+
+在 `PostPage.tsx` 里，分享按钮那一行下面放操作按钮，正文下面放评论：
+
+```tsx
+import { PostActions } from "@/components/PostActions";
+import { CommentSection } from "@/components/CommentSection";
+
+<PostActions postId={post.id} />
+```
+
+```tsx
+<MarkdownContent content={post.content} />
+<CommentSection postId={post.id} />
+```
+
+#### 5. 收藏列表
+
+`src/pages/BookmarksPage.tsx`：
+
+```tsx
+import { useQuery } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
+import { getMyBookmarks } from "@/api/engagement";
+import { useAuth } from "@/hooks/useAuth";
+
+export function BookmarksPage() {
+  const { user, loading } = useAuth();
+  const bookmarks = useQuery({
+    queryKey: ["bookmarks", user?.id],
+    queryFn: () => getMyBookmarks(user!.id),
+    enabled: Boolean(user),
+  });
+
+  if (loading) return <p className="text-sm text-muted-foreground">正在加载…</p>;
+  if (!user) {
+    return (
+      <Link to="/login" className="text-sm underline">
+        登录后查看收藏
+      </Link>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      <h1 className="text-2xl font-bold">我的收藏</h1>
+      {bookmarks.data?.length === 0 && (
+        <p className="text-sm text-muted-foreground">还没有收藏。</p>
+      )}
+      <ul className="space-y-3">
+        {bookmarks.data?.map((post) => (
+          <li key={post.slug}>
+            <Link to={`/posts/${post.slug}`} className="font-medium hover:underline">
+              {post.title}
+            </Link>
+            <p className="text-sm text-muted-foreground">{post.summary}</p>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+```
+
+`App.tsx` 里，和关于页同级加一条路由，不要放进 `RequireAuthor`：
+
+```tsx
+<Route path="bookmarks" element={<BookmarksPage />} />
+```
+
+顶栏已登录的那一组里加一个链接：`<Link to="/bookmarks">收藏</Link>`。
+
+### 验证
+
+1. `pnpm exec tsc --noEmit` 通过。
+2. 未登录时能看到点赞数，点击提示去登录。登录后点一次，按钮变成「已赞」，数字加 1。再点一次，数字回到原来。
+3. 换一个浏览器打开同一篇文章，点赞数和评论与第一个浏览器一致。
+4. 收藏后打开 `/bookmarks` 能看到这篇文章。取消收藏后，列表里消失。
+5. 发表一条评论，另一个浏览器能看到。只能删除自己的那条。
+---
 

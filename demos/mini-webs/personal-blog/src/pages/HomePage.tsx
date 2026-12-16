@@ -1,5 +1,6 @@
+import { useQuery } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
-import { getPublishedPosts } from "@/lib/posts";
+import { getPublishedPosts } from "@/api/posts";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -10,7 +11,15 @@ function readingMinutes(content: string) {
 }
 
 export function HomePage() {
-  const posts = getPublishedPosts();
+  const {
+    data: posts = [],
+    isPending,
+    isError,
+    error,
+  } = useQuery({
+    queryKey: ["posts"],
+    queryFn: getPublishedPosts,
+  });
   const [params, setParams] = useSearchParams();
   const tag = params.get("tag") ?? "";
   const q = params.get("q") ?? "";
@@ -44,6 +53,12 @@ export function HomePage() {
     <div className="space-y-6">
       <div className="space-y-3">
         <h1 className="text-2xl font-bold">文章</h1>
+        {isPending && <p className="text-sm text-muted-foreground">正在加载文章…</p>}
+        {isError && (
+          <p className="text-sm text-destructive">
+            {error instanceof Error ? error.message : "文章加载失败"}
+          </p>
+        )}
         <Input
           value={q}
           placeholder="搜索标题或摘要"
@@ -61,9 +76,10 @@ export function HomePage() {
         </div>
       </div>
 
-      {filtered.length === 0 ? (
+      {!isPending && !isError && filtered.length === 0 ? (
         <p className="text-sm text-muted-foreground">没有匹配的文章。</p>
-      ) : (
+      ) : null}
+      {!isPending && !isError && filtered.length > 0 ? (
         <ul className="space-y-3">
           {filtered.map((post) => (
             <li key={post.slug}>
@@ -92,7 +108,7 @@ export function HomePage() {
             </li>
           ))}
         </ul>
-      )}
+      ) : null}
     </div>
   );
 }
